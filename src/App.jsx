@@ -48,7 +48,37 @@ const TYPE_META = {
   BDE:  { color: '#4a7a4a', bg: 'rgba(74,122,74,0.10)' },
 };
 
-const SEMESTERS = ['Y1S1','Y1S2','Y2S1','Y2S2','Y3S1','Y3S2','Y4S1','Y4S2'];
+const SEMESTERS = ['Y1S1','Y1S2','Y2S1','Y2S2','Y3S1','Y3S2','Y4S1','Y4S2','Y5S1','Y5S2'];
+
+// ─── Programme presets ──────────────────────────────────────────────────────
+
+const PROGRAMME_PRESETS = {
+  'single-y1': {
+    label: 'Single major / 2nd major (4yr, admitted Y1)',
+    totalQuota: 24, coreCap: 12,
+  },
+  'double-y1': {
+    label: 'Double Degree (5yr, admitted Y1)',
+    totalQuota: 24, coreCap: 12,
+    note: 'NTU policy treats DDPs the same as 4/5-yr Y1 admits; verify with your School',
+  },
+  'direct-y2': {
+    label: 'Direct entry (admitted Y2)',
+    totalQuota: 18, coreCap: 9,
+    note: 'Estimate — confirm with your School',
+  },
+  'direct-y3': {
+    label: 'Direct entry (admitted Y3 / advanced standing)',
+    totalQuota: 12, coreCap: 6,
+    note: 'Estimate — confirm with your School',
+  },
+  'custom': {
+    label: 'Custom (set manually below)',
+  },
+};
+
+const NTU_TRANSCRIPT_URL = 'https://wis.ntu.edu.sg/webexe/owa/request_transcript_und.LoginN?pType=SH';
+const NTU_HANDBOOK_URL = 'https://www.ntu.edu.sg/admissions/matriculation/academic-handbook';
 
 // ─── Sample data: Joycelyn's audit + Y4 plan ────────────────────────────────
 
@@ -161,6 +191,22 @@ async function extractPdfText(arrayBuffer) {
   return full;
 }
 
+// Parses NTU PDF — auto-detects degree audit vs examination transcript format
+function parseNtuPdf(rawText) {
+  const text = rawText.replace(/\s+/g, ' ');
+  // Transcript indicators
+  if (/EXAMINATION RESULTS/i.test(text) && /\d{4}-\d{4}\s+SEMESTER\s+\d/.test(text)) {
+    return parseTranscript(text);
+  }
+  // Degree audit indicators
+  if (/Academic Year\s+\d{4}\s*,?\s*Semester/i.test(text)) {
+    return parseDegreeAudit(text);
+  }
+  // Fallback: try audit first, then transcript
+  const audit = parseDegreeAudit(text);
+  return audit.length > 0 ? audit : parseTranscript(text);
+}
+
 // Parses NTU degree audit text into module objects.
 // Designed to be tolerant of how PDF.js flattens the columns.
 function parseDegreeAudit(rawText) {
@@ -180,7 +226,6 @@ function parseDegreeAudit(rawText) {
     const endIdx = s + 1 < semMatches.length ? semMatches[s + 1].index : text.length;
     let body = text.slice(startIdx, endIdx);
 
-    // Cut at the first end-of-block marker
     const cutMarkers = ['Total AU Earned', 'Semester GPA', 'Exam Status', 'Courses Registered'];
     let cutAt = body.length;
     for (const marker of cutMarkers) {
@@ -189,7 +234,6 @@ function parseDegreeAudit(rawText) {
     }
     body = body.slice(0, cutAt);
 
-    // Find all course codes; segments between consecutive codes are module records
     const codeRegex = /\b([A-Z]{2,3}\d{4})\b/g;
     const codeMatches = [...body.matchAll(codeRegex)];
 
@@ -248,6 +292,96 @@ function parseDegreeAudit(rawText) {
   return modules;
 }
 
+// Parses NTU Examination Results / unofficial transcript format
+function parseTranscript(rawText) {
+  const text = rawText.replace(/\s+/g, ' ');
+  const modules = [];
+
+  // "2023-2024 SEMESTER 1" or "2023-2024 SEMESTER 1 (ON GLOBAL EDUCATION AND MOBILITY PROGRAMME)"
+  const semRegex = /(\d{4})-(\d{4})\s+SEMESTER\s+(\d)/g;
+  const semMatches = [...text.matchAll(semRegex)];
+
+  // Infer Year 1 from earliest academic year
+  const startYears = semMatches.map(m => parseInt(m[1], 10));
+  const startYear = startYears.length > 0 ? Math.min(...startYears) : 2023;
+
+  for (let s = 0; s < semMatches.length; s++) {
+    const m = semMatches[s];
+    const acadYear = parseInt(m[1], 10);
+    const sem = m[3];
+    const studyYear = acadYear - startYear + 1;
+    const semCode = `Y${studyYear}S${sem}`;
+
+    const startIdx = m.index + m[0].length;
+    const endIdx = s + 1 < semMatches.length ? semMatches[s + 1].index : text.length;
+    let body = text.slice(startIdx, endIdx);
+
+    const cutMarkers = ['No. of Academic Units Earned', 'Cumulative Grade Point', 'TOTAL ACADEMIC UNITS', 'END OF RESULTS', 'GRADING SYSTEM'];
+    let cutAt = body.length;
+    for (const marker of cutMarkers) {
+      const idx = body.indexOf(marker);
+      if (idx >= 0 && idx < cutAt) cutAt = idx;
+    }
+    body = body.slice(0, cutAt);
+
+    const codeRegex = /\b([A-Z]{2,3}\d{4})\b/g;
+    const codeMatches = [...body.matchAll(codeRegex)];
+
+    for (let i = 0; i < codeMatches.length; i++) {
+      const startCI = codeMatches[i].index;
+      const endCI = i + 1 < codeMatches.length ? codeMatches[i + 1].index : body.length;
+      const segment = body.slice(startCI, endCI).trim();
+      const tokens = segment.split(/\s+/).filter(Boolean);
+      if (tokens.length < 3) continue;
+
+      // Last token might be Grade Point (numeric like "4.00", "5.00", "0.00") — pop if so
+      const lastTok = tokens[tokens.length - 1];
+      const isGradePoint = /^\d+\.\d{2}$/.test(lastTok) && parseFloat(lastTok) <= 5.5;
+      if (isGradePoint) tokens.pop();
+
+      if (tokens.length < 3) continue;
+      const gradeRaw = tokens.pop();
+      const auRaw = tokens.pop();
+
+      const au = parseFloat(auRaw);
+      if (isNaN(au) || au < 1 || au > 20) continue;
+
+      const code = tokens.shift();
+      const title = tokens.join(' ').replace(/\s*&\s*/g, ' & ').trim();
+      if (!title) continue;
+
+      // Type inference by code prefix (transcript doesn't tell us)
+      const prefix = code.match(/^[A-Z]+/)[0];
+      let finalType = 'Core';
+      if (['CC', 'HW', 'ML'].includes(prefix)) finalType = 'ICC';
+      else if (['SC', 'IE', 'CB'].includes(prefix)) finalType = 'BDE';
+
+      const validGrade = ['A+','A','A-','B+','B','B-','C+','C','D+','D','F','PASS','TC','S','U','NR','EX','IP'].includes(gradeRaw);
+      const grade = validGrade ? gradeRaw : '—';
+
+      // PASS = either FGO'd or P/F course; mark as locked by default (user can edit)
+      const isFGOd = grade === 'PASS' || grade === 'P';
+      // TC (transfer credit) doesn't count toward CGPA either
+      const isTC = grade === 'TC';
+
+      modules.push({
+        code,
+        name: titleCase(title),
+        au,
+        grade: grade === 'PASS' ? 'P' : grade,
+        type: finalType,
+        sem: semCode,
+        status: 'completed',
+        eligible: !isTC, // TC modules aren't eligible for FGO
+        locked: isFGOd,
+        fgo: isFGOd,
+        note: isTC ? 'Transfer credit (exchange) — excluded from CGPA & FGO' : '',
+      });
+    }
+  }
+  return modules;
+}
+
 // NTU PDFs render in all caps — convert to a nicer Title Case for display
 function titleCase(s) {
   const lowers = new Set(['&','of','for','in','to','the','and','a','an','on','at','with']);
@@ -262,10 +396,11 @@ function titleCase(s) {
 const gp = (g) => GRADE_POINTS[g] ?? null;
 
 function computeStats(mods) {
+  const NON_GRADED = new Set(['P', 'PASS', 'TC', 'S', '—', '-', 'NR', 'EX', 'IP']);
   let num = 0, den = 0;
   for (const m of mods) {
     if (m.fgo) continue;
-    if (m.grade === 'P' || m.grade === '—' || m.grade == null) continue;
+    if (NON_GRADED.has(m.grade) || m.grade == null) continue;
     if (gp(m.grade) == null) continue;
     num += m.au * gp(m.grade);
     den += m.au;
@@ -326,6 +461,7 @@ function App() {
   const [modules, setModules] = useState(() => makeSampleData());
   const [totalQuota, setTotalQuota] = useState(24);
   const [coreCap, setCoreCap] = useState(12);
+  const [programme, setProgramme] = useState('single-y1');
   const [editing, setEditing] = useState(null); // null | 'new' | module id
   const [collapsed, setCollapsed] = useState({ Y3S1: true, Y3S2: true });
   const [showSettings, setShowSettings] = useState(false);
@@ -334,7 +470,8 @@ function App() {
   const [shareNotice, setShareNotice] = useState('');
   const [pdfStatus, setPdfStatus] = useState(''); // loading message during PDF import
   const [pdfPreview, setPdfPreview] = useState(null); // {modules: [...]}
-  const fileInputRef = useRef(null);
+  const [showHelp, setShowHelp] = useState(false);
+  const [showBulkAdd, setShowBulkAdd] = useState(false);
   const pdfInputRef = useRef(null);
 
   useEffect(() => {
@@ -347,6 +484,7 @@ function App() {
           if (p.totalQuota) setTotalQuota(p.totalQuota);
           if (p.coreCap) setCoreCap(p.coreCap);
           if (p.targetCGPA) setTargetCGPA(p.targetCGPA);
+          if (p.programme) setProgramme(p.programme);
         }
       } catch (e) {}
       setLoaded(true);
@@ -369,17 +507,32 @@ function App() {
         setShareNotice('Loaded plan from shared link');
         setTimeout(() => setShareNotice(''), 4000);
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        return; // Skip help auto-show for shared link visits
       } catch (e) {
         console.error('Could not load shared plan:', e);
       }
     }
+    // Auto-show help on first visit
+    (async () => {
+      try {
+        const seen = await storage.get('fgo:seenHelp:v3');
+        if (!seen || !seen.value) setShowHelp(true);
+      } catch {
+        setShowHelp(true);
+      }
+    })();
   }, [loaded]);
+
+  const closeHelp = () => {
+    setShowHelp(false);
+    storage.set('fgo:seenHelp:v3', 'true').catch(() => {});
+  };
 
   useEffect(() => {
     if (!loaded) return;
-    const payload = JSON.stringify({ modules, totalQuota, coreCap, targetCGPA });
+    const payload = JSON.stringify({ modules, totalQuota, coreCap, targetCGPA, programme });
     storage.set('fgo:state:v2', payload).catch(() => {});
-  }, [modules, totalQuota, coreCap, targetCGPA, loaded]);
+  }, [modules, totalQuota, coreCap, targetCGPA, programme, loaded]);
 
   useEffect(() => {
     if (document.getElementById('fgo-fonts')) return;
@@ -431,6 +584,27 @@ function App() {
     setEditing(null);
   };
 
+  const bulkSave = (newModules) => {
+    const stamped = newModules.map((m, i) => ({
+      id: 'm' + Date.now() + '_' + i,
+      fgo: false,
+      locked: false,
+      note: '',
+      ...m,
+    }));
+    setModules(ms => [...ms, ...stamped]);
+    setShowBulkAdd(false);
+  };
+
+  const applyProgramme = (key) => {
+    setProgramme(key);
+    const preset = PROGRAMME_PRESETS[key];
+    if (preset && typeof preset.totalQuota === 'number') {
+      setTotalQuota(preset.totalQuota);
+      setCoreCap(preset.coreCap);
+    }
+  };
+
   const runOptimize = () => setModules(optimize(modules, totalQuota, coreCap));
   const clearFGO = () => setModules(ms => ms.map(m => m.locked ? m : { ...m, fgo: false }));
 
@@ -448,34 +622,10 @@ function App() {
     }
   };
 
-  const exportJSON = () => {
-    const payload = { modules, totalQuota, coreCap, targetCGPA, exportedAt: new Date().toISOString() };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `fgo-plan-${new Date().toISOString().split('T')[0]}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const importJSON = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      try {
-        const data = JSON.parse(ev.target.result);
-        if (data.modules) setModules(data.modules);
-        if (typeof data.totalQuota === 'number') setTotalQuota(data.totalQuota);
-        if (typeof data.coreCap === 'number') setCoreCap(data.coreCap);
-        if (typeof data.targetCGPA === 'number') setTargetCGPA(data.targetCGPA);
-      } catch {
-        alert('Could not parse that file. Make sure it is a valid FGO plan JSON.');
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
+  const exportPDF = () => {
+    // Expand all semester groups so they appear in the printout
+    setCollapsed({});
+    setTimeout(() => window.print(), 150);
   };
 
   const shareLink = async () => {
@@ -508,11 +658,11 @@ function App() {
       setPdfStatus('Reading PDF pages…');
       const text = await extractPdfText(buf);
       setPdfStatus('Parsing modules…');
-      const parsed = parseDegreeAudit(text);
+      const parsed = parseNtuPdf(text);
       setPdfStatus('');
 
       if (parsed.length === 0) {
-        alert('No modules found. This may not be an NTU degree audit, or the format isn\'t recognised. Try copying the file from StudentLink → Degree Audit → Print to PDF.');
+        alert('No modules found in this PDF. Make sure you uploaded an NTU degree audit or examination transcript.\n\nYou can request your unofficial transcript via the self-help system linked at the bottom of the page.');
         return;
       }
 
@@ -596,6 +746,8 @@ function App() {
         .row.locked { opacity: 0.6; }
         .row-edit { opacity: 0.35; transition: opacity .15s; padding: 3px 10px; background: transparent; border: 1px solid ${C.borderSoft}; border-radius: 5px; color: ${C.textMute}; cursor: pointer; font-size: 11px; font-family: inherit; }
         .row-edit:hover { background: ${C.surface}; color: ${C.text}; border-color: ${C.accent}; opacity: 1; }
+        .row-delete { color: ${C.bad}; padding: 3px 8px; font-size: 14px; line-height: 1; font-weight: 600; }
+        .row-delete:hover { background: ${C.bad}12; color: ${C.bad}; border-color: ${C.bad}; opacity: 1; }
         @media (hover: none) { .row-edit { opacity: 0.7; } }
         .badge { font-family: "JetBrains Mono", monospace; font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 4px; text-transform: uppercase; letter-spacing: 0.05em; }
         .grade-pill { font-family: "JetBrains Mono", monospace; font-weight: 600; font-size: 13px; min-width: 38px; text-align: center; padding: 4px 8px; border-radius: 6px; }
@@ -604,6 +756,27 @@ function App() {
         .progress { height: 6px; background: ${C.surface2}; border-radius: 3px; overflow: hidden; position: relative; }
         .progress-fill { height: 100%; background: ${C.accent}; transition: width .3s ease; }
         @keyframes fgoToast { from { opacity: 0; transform: translate(-50%, 10px); } to { opacity: 1; transform: translate(-50%, 0); } }
+
+        @media print {
+          @page { size: A4 portrait; margin: 14mm; }
+          body, html { background: #fff !important; }
+          .no-print { display: none !important; }
+          .row-edit, .checkbox + * select, select, input[type="number"] { display: none !important; }
+          .row select { display: none !important; }
+          header { background: #fff !important; border-bottom: 2px solid #1f1a14 !important; padding: 0 0 12px !important; margin-bottom: 12px; }
+          h1 { font-size: 24pt !important; }
+          .row { padding: 6px 8px !important; }
+          .row:hover { background: transparent !important; }
+          .badge { border: 1px solid #aaa !important; color: #555 !important; background: #fff !important; }
+          .grade-pill { border: 1px solid #aaa !important; }
+          .progress { background: #eee !important; }
+          .progress-fill { background: #555 !important; }
+          .sem-header { background: #f5f1e8 !important; page-break-after: avoid; }
+          .row { page-break-inside: avoid; }
+          a { color: #1f1a14 !important; text-decoration: none !important; }
+          /* Hide modal overlays */
+          [role="dialog"], .fgo-modal { display: none !important; }
+        }
       `}</style>
 
       <header style={{
@@ -628,14 +801,18 @@ function App() {
             fontStyle: 'italic',
           }}>
             <span style={{ color: C.accent }}>FGO</span> Optimiser
+            <span className="mono" style={{
+              fontSize: 11, fontStyle: 'normal', fontWeight: 600, color: C.accent,
+              marginLeft: 10, padding: '3px 8px', background: C.accentBg,
+              borderRadius: 4, letterSpacing: '0.05em', verticalAlign: 'middle',
+            }}>v3.0</span>
           </h1>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn btn-ghost" onClick={() => pdfInputRef.current?.click()}>Import audit (PDF)</button>
+        <div className="no-print" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn btn-ghost" onClick={() => setShowHelp(true)}>How it works</button>
+          <button className="btn btn-ghost" onClick={() => pdfInputRef.current?.click()}>Import PDF</button>
           <button className="btn btn-ghost" onClick={shareLink}>Share link</button>
-          <button className="btn btn-ghost" onClick={exportJSON}>Export</button>
-          <button className="btn btn-ghost" onClick={() => fileInputRef.current?.click()}>Import</button>
-          <input ref={fileInputRef} type="file" accept=".json,application/json" onChange={importJSON} style={{ display: 'none' }} />
+          <button className="btn btn-ghost" onClick={exportPDF}>Export PDF</button>
           <input ref={pdfInputRef} type="file" accept=".pdf,application/pdf" onChange={importPDF} style={{ display: 'none' }} />
           <button className="btn btn-ghost" onClick={() => setShowSettings(s => !s)}>Settings</button>
           <button className="btn btn-ghost" onClick={resetToSample}>Reset</button>
@@ -643,24 +820,41 @@ function App() {
       </header>
 
       {showSettings && (
-        <div style={{ ...cardStyle, margin: '16px 24px', padding: 20 }}>
+        <div style={{ ...cardStyle, margin: '16px 24px', padding: 20 }} className="no-print">
           <div style={{ fontSize: 11, letterSpacing: '0.2em', color: C.textDim, textTransform: 'uppercase', marginBottom: 14 }}>
-            Quota Configuration
+            Programme & Quota
           </div>
+
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 16 }}>
+            <span style={{ fontSize: 12, color: C.textMute }}>Programme preset</span>
+            <select value={programme} onChange={e => applyProgramme(e.target.value)} style={{ minWidth: 320 }}>
+              {Object.entries(PROGRAMME_PRESETS).map(([k, v]) => (
+                <option key={k} value={k}>{v.label}</option>
+              ))}
+            </select>
+            {PROGRAMME_PRESETS[programme]?.note && (
+              <span style={{ fontSize: 11, color: C.warn, fontStyle: 'italic', marginTop: 4 }}>
+                {PROGRAMME_PRESETS[programme].note}
+              </span>
+            )}
+          </label>
+
           <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap' }}>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <span style={{ fontSize: 12, color: C.textMute }}>Total FGO quota (AU)</span>
-              <input type="number" className="mono" value={totalQuota} onChange={e => setTotalQuota(+e.target.value || 0)} style={{ width: 100 }} />
+              <input type="number" className="mono" value={totalQuota} onChange={e => { setTotalQuota(+e.target.value || 0); setProgramme('custom'); }} style={{ width: 100 }} />
             </label>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <span style={{ fontSize: 12, color: C.textMute }}>Core/ICC/MPE cap (AU)</span>
-              <input type="number" className="mono" value={coreCap} onChange={e => setCoreCap(+e.target.value || 0)} style={{ width: 100 }} />
+              <span style={{ fontSize: 12, color: C.textMute }}>Core / ICC / MPE cap (AU)</span>
+              <input type="number" className="mono" value={coreCap} onChange={e => { setCoreCap(+e.target.value || 0); setProgramme('custom'); }} style={{ width: 100 }} />
             </label>
           </div>
+
           <div style={{ fontSize: 12, color: C.textDim, marginTop: 14, lineHeight: 1.6 }}>
-            Defaults reflect the AY2025–26 Expanded FGO for a 4-year full-time programme admitted to Year 1: <span className="mono">24 AU</span> total quota, max <span className="mono">12 AU</span> on Core / ICC / MPE. Check your programme's specific quota in NTU's Academic Handbook.
+            Presets reflect NTU's AY2025–26 Expanded FGO. Verify your specific programme's quota in the <a href={NTU_HANDBOOK_URL} target="_blank" rel="noopener" style={{ color: C.accent }}>Academic Handbook</a>.
           </div>
-          <div style={{ marginTop: 16, display: 'flex', gap: 8 }}>
+
+          <div style={{ marginTop: 18, paddingTop: 16, borderTop: `1px solid ${C.borderSoft}`, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button className="btn btn-ghost" onClick={clearAll}>Clear all modules</button>
             <button className="btn btn-ghost" onClick={clearFGO}>Clear FGO selections</button>
           </div>
@@ -761,14 +955,18 @@ function App() {
         </div>
       </div>
 
-      <div style={{ padding: '0 24px 20px', display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+      <div style={{ padding: '0 24px 20px', display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }} className="no-print">
         <button className="btn btn-primary" onClick={runOptimize}>✦ Auto-optimise</button>
         <button className="btn" onClick={clearFGO}>Clear selections</button>
         <button className="btn" onClick={() => setEditing('new')}>+ Add module</button>
+        <button className="btn" onClick={() => setShowBulkAdd(true)}>+ Add semester</button>
         <div style={{ flex: 1 }} />
-        <div style={{ fontSize: 12, color: C.textDim, fontStyle: 'italic' }}>
-          Tip: tap Edit on any row to change any field
-        </div>
+        <a href={NTU_TRANSCRIPT_URL} target="_blank" rel="noopener" style={{
+          fontSize: 12, color: C.accent, textDecoration: 'none', fontStyle: 'italic',
+          borderBottom: `1px dashed ${C.accent}`, paddingBottom: 1,
+        }}>
+          Request your unofficial transcript (self-help) →
+        </a>
       </div>
 
       <div style={{ padding: '0 24px 32px' }}>
@@ -801,6 +999,11 @@ function App() {
                     onToggle={() => toggleFGO(m.id)}
                     onGrade={(g) => updateGrade(m.id, g)}
                     onEdit={() => setEditing(m.id)}
+                    onDelete={() => {
+                      if (window.confirm(`Delete ${m.code} — ${m.name}?`)) {
+                        deleteModule(m.id);
+                      }
+                    }}
                   />
                 ))}
               </div>
@@ -858,6 +1061,15 @@ function App() {
         />
       )}
 
+      {showHelp && <HelpModal onClose={closeHelp} transcriptUrl={NTU_TRANSCRIPT_URL} />}
+
+      {showBulkAdd && (
+        <BulkAddModal
+          onCancel={() => setShowBulkAdd(false)}
+          onSave={bulkSave}
+        />
+      )}
+
       {shareNotice && (
         <div style={{
           position: 'fixed', bottom: 24, left: '50%', transform: 'translateX(-50%)',
@@ -874,7 +1086,7 @@ function App() {
 
 // ─── Module Row ─────────────────────────────────────────────────────────────
 
-function ModuleRow({ m, onToggle, onGrade, onEdit }) {
+function ModuleRow({ m, onToggle, onGrade, onEdit, onDelete }) {
   const tm = TYPE_META[m.type] || TYPE_META.BDE;
   const isPlanned = m.status === 'planned';
   const isLetter = m.grade && GRADE_POINTS[m.grade] !== undefined;
@@ -913,6 +1125,7 @@ function ModuleRow({ m, onToggle, onGrade, onEdit }) {
       </div>
 
       <button className="row-edit" onClick={onEdit}>Edit</button>
+      <button className="row-edit row-delete" onClick={onDelete} title="Delete this module" aria-label="Delete module">×</button>
 
       <span className="badge" style={{ color: tm.color, background: tm.bg, border: `1px solid ${tm.color}30` }}>
         {m.type}
@@ -1066,6 +1279,9 @@ function EditModal({ initial, isNew, onCancel, onSave, onDelete }) {
             <select value={form.grade} onChange={e => upd('grade', e.target.value)} style={{ width: '100%' }}>
               {GRADES_ORDER.map(g => <option key={g} value={g}>{g}</option>)}
               <option value="P">P (already FGO'd)</option>
+              <option value="PASS">PASS (P/F course, e.g. internship)</option>
+              <option value="TC">TC (transfer credit)</option>
+              <option value="S">S (Satisfactory, pre-AY24/25)</option>
               <option value="—">— (no grade)</option>
             </select>
           </Field>
@@ -1252,6 +1468,278 @@ function PdfPreviewModal({ preview, setPreview, onApply, existingCodes }) {
           <button className="btn btn-primary" disabled={selected.length === 0} onClick={() => onApply(selected, 'replace')}>
             Replace completed ({selected.length})
           </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Help / Onboarding Modal ────────────────────────────────────────────────
+
+function HelpModal({ onClose, transcriptUrl }) {
+  const steps = [
+    {
+      title: 'Get your records from NTU',
+      body: <>Request your unofficial transcript via the self-help system — no waiting. <a href={transcriptUrl} target="_blank" rel="noopener" style={{ color: C.accent }}>Open the transcript request page →</a></>,
+    },
+    {
+      title: 'Import the PDF',
+      body: 'Click Import PDF in the top bar → select the file. The tool reads your modules, grades, and AU directly from the PDF, no copy-paste needed. Works on both the degree audit and the examination transcript.',
+    },
+    {
+      title: 'Set your programme',
+      body: 'Open Settings → pick your programme preset (single major, double degree, direct entry). Your FGO quota and Core/ICC/MPE cap fill in automatically based on NTU\'s AY2025-26 Expanded FGO rules.',
+    },
+    {
+      title: 'Add Year 4 planned modules',
+      body: 'Click "+ Add module" for any course not on your transcript yet. Set an expected grade; the optimiser uses that to decide which modules to FGO. Edit any row\'s grade inline.',
+    },
+    {
+      title: 'Auto-optimise',
+      body: 'Click ✦ Auto-optimise. The tool greedily picks which modules to FGO retroactively to maximise your CGPA, respecting your total quota and the Core/ICC/MPE sub-cap. Override manually by clicking the checkbox on any row.',
+    },
+    {
+      title: 'Share or save',
+      body: 'Use Share link to copy a URL containing your full plan — send it to friends or your advisor. Or use Export PDF to print a clean summary.',
+    },
+  ];
+
+  return (
+    <div style={{
+      position: 'fixed', inset: 0, background: 'rgba(31,26,20,0.55)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, zIndex: 110,
+      backdropFilter: 'blur(6px)',
+    }} onClick={onClose}>
+      <div onClick={e => e.stopPropagation()} style={{
+        background: C.surface, border: `1px solid ${C.border}`, borderRadius: 14,
+        padding: '28px 30px', maxWidth: 580, width: '100%', maxHeight: '92vh', overflowY: 'auto',
+        boxShadow: '0 24px 60px rgba(31,26,20,0.25)',
+      }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 6 }}>
+          <h3 className="display" style={{ margin: 0, fontWeight: 400, fontSize: 26, fontStyle: 'italic' }}>
+            How it works
+          </h3>
+          <button onClick={onClose} style={{
+            background: 'transparent', border: 'none', color: C.textMute,
+            fontSize: 22, cursor: 'pointer', padding: 4, lineHeight: 1,
+          }} aria-label="Close">×</button>
+        </div>
+        <div style={{ fontSize: 13, color: C.textMute, marginBottom: 22, lineHeight: 1.6 }}>
+          A short walkthrough — close anytime, reopen via the <strong>How it works</strong> button.
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+          {steps.map((s, i) => (
+            <div key={i} style={{ display: 'flex', gap: 14, alignItems: 'flex-start' }}>
+              <div style={{
+                flexShrink: 0, width: 30, height: 30, borderRadius: '50%',
+                background: C.accent, color: '#fff',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                fontFamily: '"Fraunces", serif', fontWeight: 500, fontSize: 14,
+                marginTop: 2,
+              }}>{i + 1}</div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="display" style={{ fontSize: 17, fontWeight: 500, marginBottom: 4, letterSpacing: '-0.01em' }}>
+                  {s.title}
+                </div>
+                <div style={{ fontSize: 13.5, color: C.textMute, lineHeight: 1.65 }}>
+                  {s.body}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div style={{
+          marginTop: 26, padding: '16px 18px',
+          background: C.accentBg, borderRadius: 10,
+          fontSize: 12.5, color: C.text, lineHeight: 1.65,
+        }}>
+          <div className="display" style={{ fontSize: 14, fontWeight: 500, marginBottom: 6, color: C.accent }}>
+            About FGO
+          </div>
+          The Flexible Grading Option converts eligible course grades to <em>Pass</em>, excluding them from your CGPA. Under the AY2025–26 <strong>Expanded FGO</strong>, you can declare retroactively on past modules in any window before graduation. Excluded by default: Final Year Projects, Professional Internships, sanctioned courses.
+        </div>
+
+        <div style={{ marginTop: 22, display: 'flex', justifyContent: 'flex-end' }}>
+          <button className="btn btn-primary" onClick={onClose}>Get started</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Bulk Add Modal ─────────────────────────────────────────────────────────
+
+function BulkAddModal({ onCancel, onSave }) {
+  const [sem, setSem] = useState('Y4S1');
+  const [status, setStatus] = useState('planned');
+  const [rows, setRows] = useState(() => Array(5).fill(null).map(() => makeRow()));
+
+  function makeRow() {
+    return { code: '', name: '', au: 3, type: 'Core', grade: 'B+', eligible: true };
+  }
+
+  const updateRow = (i, key, val) => {
+    setRows(rs => rs.map((r, idx) => idx === i ? { ...r, [key]: val } : r));
+  };
+  const addRow = () => setRows(rs => [...rs, makeRow()]);
+  const removeRow = (i) => setRows(rs => rs.filter((_, idx) => idx !== i));
+
+  const validRows = rows.filter(r => r.code.trim() && r.name.trim());
+  const totalAu = validRows.reduce((s, r) => s + (+r.au || 0), 0);
+
+  const save = () => {
+    if (validRows.length === 0) {
+      alert('Add at least one module with both a code and a name.');
+      return;
+    }
+    const cleaned = validRows.map(r => ({
+      code: r.code.trim().toUpperCase(),
+      name: r.name.trim(),
+      au: +r.au || 0,
+      type: r.type,
+      grade: r.grade,
+      eligible: r.eligible,
+      sem,
+      status,
+    }));
+    onSave(cleaned);
+  };
+
+  return (
+    <div style={{
+      position: 'fixed', inset: 0, background: 'rgba(31,26,20,0.45)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, zIndex: 100,
+      backdropFilter: 'blur(4px)',
+    }} onClick={onCancel}>
+      <div onClick={e => e.stopPropagation()} style={{
+        background: C.surface, border: `1px solid ${C.border}`, borderRadius: 14,
+        padding: '24px 26px', maxWidth: 780, width: '100%', maxHeight: '92vh',
+        display: 'flex', flexDirection: 'column',
+        boxShadow: '0 20px 50px rgba(31,26,20,0.18)',
+      }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 4 }}>
+          <h3 className="display" style={{ margin: 0, fontWeight: 400, fontSize: 24, fontStyle: 'italic' }}>
+            Add semester
+          </h3>
+          <button onClick={onCancel} style={{
+            background: 'transparent', border: 'none', color: C.textMute,
+            fontSize: 22, cursor: 'pointer', padding: 4, lineHeight: 1,
+          }} aria-label="Close">×</button>
+        </div>
+        <div style={{ fontSize: 13, color: C.textMute, marginBottom: 18, lineHeight: 1.6 }}>
+          Pick a semester, then add as many modules as you like. Empty rows are ignored on save.
+        </div>
+
+        {/* Semester + Status */}
+        <div style={{
+          display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 16,
+          padding: '14px 16px', background: C.surface2, borderRadius: 10,
+        }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <span style={{ fontSize: 10, color: C.textMute, letterSpacing: '0.12em', textTransform: 'uppercase' }}>Semester</span>
+            <select value={sem} onChange={e => setSem(e.target.value)} style={{ minWidth: 90 }}>
+              {SEMESTERS.map(s => <option key={s} value={s}>{s}</option>)}
+            </select>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <span style={{ fontSize: 10, color: C.textMute, letterSpacing: '0.12em', textTransform: 'uppercase' }}>Status</span>
+            <select value={status} onChange={e => setStatus(e.target.value)}>
+              <option value="planned">Planned</option>
+              <option value="completed">Completed</option>
+            </select>
+          </label>
+        </div>
+
+        {/* Rows */}
+        <div style={{
+          flex: 1, overflowY: 'auto',
+          border: `1px solid ${C.borderSoft}`, borderRadius: 10,
+        }}>
+          {/* Column headers (visible on wider screens only) */}
+          <div style={{
+            display: 'flex', gap: 8, padding: '8px 12px',
+            background: C.surface2, borderBottom: `1px solid ${C.borderSoft}`,
+            fontSize: 10, letterSpacing: '0.12em', textTransform: 'uppercase', color: C.textMute,
+          }}>
+            <span style={{ minWidth: 100 }}>Code</span>
+            <span style={{ flex: 1, minWidth: 140 }}>Course name</span>
+            <span style={{ minWidth: 50, textAlign: 'center' }}>AU</span>
+            <span style={{ minWidth: 80 }}>Type</span>
+            <span style={{ minWidth: 70 }}>Grade</span>
+            <span style={{ minWidth: 24 }}></span>
+          </div>
+
+          {rows.map((r, i) => (
+            <div key={i} style={{
+              display: 'flex', gap: 8, padding: '8px 12px', alignItems: 'center',
+              borderBottom: `1px solid ${C.borderSoft}`, flexWrap: 'wrap',
+            }}>
+              <input
+                value={r.code}
+                onChange={e => updateRow(i, 'code', e.target.value)}
+                placeholder="MT3001"
+                style={{ minWidth: 100, width: 100 }}
+              />
+              <input
+                value={r.name}
+                onChange={e => updateRow(i, 'name', e.target.value)}
+                placeholder="Course name"
+                style={{ flex: 1, minWidth: 140 }}
+              />
+              <input
+                type="number"
+                value={r.au}
+                onChange={e => updateRow(i, 'au', +e.target.value || 0)}
+                style={{ width: 50, textAlign: 'center' }}
+              />
+              <select value={r.type} onChange={e => updateRow(i, 'type', e.target.value)} style={{ minWidth: 80 }}>
+                {Object.keys(TYPE_META).map(t => <option key={t} value={t}>{t}</option>)}
+              </select>
+              <select value={r.grade} onChange={e => updateRow(i, 'grade', e.target.value)} style={{ minWidth: 70 }}>
+                {GRADES_ORDER.map(g => <option key={g} value={g}>{g}</option>)}
+                <option value="PASS">PASS</option>
+                <option value="TC">TC</option>
+                <option value="—">—</option>
+              </select>
+              <button
+                onClick={() => removeRow(i)}
+                disabled={rows.length === 1}
+                style={{
+                  background: 'transparent', border: 'none', color: C.textDim,
+                  cursor: rows.length === 1 ? 'not-allowed' : 'pointer',
+                  fontSize: 18, padding: 4, lineHeight: 1, width: 24,
+                  opacity: rows.length === 1 ? 0.3 : 1,
+                }}
+                title="Remove row"
+              >×</button>
+            </div>
+          ))}
+
+          <div style={{ padding: 10, textAlign: 'center' }}>
+            <button className="btn btn-ghost btn-tiny" onClick={addRow}>+ Add another row</button>
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div style={{
+          display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+          marginTop: 16, gap: 12, flexWrap: 'wrap',
+        }}>
+          <div style={{ fontSize: 12, color: C.textMute }}>
+            <span className="mono" style={{ color: validRows.length > 0 ? C.accent : C.textDim, fontWeight: 600 }}>
+              {validRows.length}
+            </span>{' '}
+            module{validRows.length !== 1 ? 's' : ''} ready,{' '}
+            <span className="mono">{totalAu}</span> AU total
+          </div>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button className="btn" onClick={onCancel}>Cancel</button>
+            <button className="btn btn-primary" disabled={validRows.length === 0} onClick={save}>
+              Add {validRows.length || ''} to {sem}
+            </button>
+          </div>
         </div>
       </div>
     </div>
