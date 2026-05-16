@@ -118,6 +118,145 @@ function makeSampleData() {
   }));
 }
 
+// ─── PDF parsing for NTU degree audits ──────────────────────────────────────
+
+const PDFJS_VERSION = '3.11.174';
+const PDFJS_CDN = `https://unpkg.com/pdfjs-dist@${PDFJS_VERSION}/build/pdf.min.js`;
+const PDFJS_WORKER = `https://unpkg.com/pdfjs-dist@${PDFJS_VERSION}/build/pdf.worker.min.js`;
+
+function loadPdfJs() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  return new Promise((resolve, reject) => {
+    const existing = document.getElementById('pdfjs-script');
+    if (existing) {
+      existing.addEventListener('load', () => resolve(window.pdfjsLib));
+      existing.addEventListener('error', reject);
+      return;
+    }
+    const s = document.createElement('script');
+    s.id = 'pdfjs-script';
+    s.src = PDFJS_CDN;
+    s.onload = () => {
+      if (window.pdfjsLib) {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+        resolve(window.pdfjsLib);
+      } else {
+        reject(new Error('PDF.js failed to expose pdfjsLib'));
+      }
+    };
+    s.onerror = () => reject(new Error('Could not load PDF.js from CDN'));
+    document.head.appendChild(s);
+  });
+}
+
+async function extractPdfText(arrayBuffer) {
+  const pdfjs = await loadPdfJs();
+  const pdf = await pdfjs.getDocument({ data: arrayBuffer }).promise;
+  let full = '';
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    full += content.items.map(it => it.str).join(' ') + ' ';
+  }
+  return full;
+}
+
+// Parses NTU degree audit text into module objects.
+// Designed to be tolerant of how PDF.js flattens the columns.
+function parseDegreeAudit(rawText) {
+  const text = rawText.replace(/\s+/g, ' ');
+  const modules = [];
+
+  const semHeaderRegex = /Academic Year\s+(\d{4})\s*,?\s*Semester\s+(\d)\s+Study Year\s+(\d)/g;
+  const semMatches = [...text.matchAll(semHeaderRegex)];
+
+  for (let s = 0; s < semMatches.length; s++) {
+    const m = semMatches[s];
+    const sem = m[2];
+    const studyYear = m[3];
+    const semCode = `Y${studyYear}S${sem}`;
+
+    const startIdx = m.index + m[0].length;
+    const endIdx = s + 1 < semMatches.length ? semMatches[s + 1].index : text.length;
+    let body = text.slice(startIdx, endIdx);
+
+    // Cut at the first end-of-block marker
+    const cutMarkers = ['Total AU Earned', 'Semester GPA', 'Exam Status', 'Courses Registered'];
+    let cutAt = body.length;
+    for (const marker of cutMarkers) {
+      const idx = body.indexOf(marker);
+      if (idx >= 0 && idx < cutAt) cutAt = idx;
+    }
+    body = body.slice(0, cutAt);
+
+    // Find all course codes; segments between consecutive codes are module records
+    const codeRegex = /\b([A-Z]{2,3}\d{4})\b/g;
+    const codeMatches = [...body.matchAll(codeRegex)];
+
+    for (let i = 0; i < codeMatches.length; i++) {
+      const startCI = codeMatches[i].index;
+      const endCI = i + 1 < codeMatches.length ? codeMatches[i + 1].index : body.length;
+      const segment = body.slice(startCI, endCI).trim();
+      const tokens = segment.split(/\s+/).filter(Boolean);
+      if (tokens.length < 4) continue;
+
+      let fgoOptIn = false;
+      if (tokens[tokens.length - 1] === 'Yes') { fgoOptIn = true; tokens.pop(); }
+
+      let group = null;
+      if (tokens[tokens.length - 1] === 'ICC') { group = 'ICC'; tokens.pop(); }
+
+      if (tokens.length < 4) continue;
+      const typeRaw = tokens.pop();
+      const gradeRaw = tokens.pop();
+      const auRaw = tokens.pop();
+
+      const au = parseInt(auRaw, 10);
+      if (isNaN(au) || au < 1 || au > 20) continue;
+
+      const code = tokens.shift();
+      const title = tokens.join(' ').replace(/\s*&\s*/g, ' & ').trim();
+      if (!title) continue;
+
+      let finalType = 'BDE';
+      if (group === 'ICC') finalType = 'ICC';
+      else if (typeRaw === 'C') finalType = 'Core';
+      else if (typeRaw === 'P' || typeRaw === 'PE') finalType = 'MPE';
+      else if (typeRaw === 'BDE') finalType = 'BDE';
+      else finalType = 'Core';
+
+      const validGrade = ['A+','A','A-','B+','B','B-','C+','C','D+','D','F','P','NR','EX','IP'].includes(gradeRaw);
+      const grade = validGrade ? gradeRaw : '—';
+
+      const isFGOd = fgoOptIn || grade === 'P';
+
+      modules.push({
+        code,
+        name: titleCase(title),
+        au,
+        grade,
+        type: finalType,
+        sem: semCode,
+        status: 'completed',
+        eligible: true,
+        locked: isFGOd,
+        fgo: isFGOd,
+        note: '',
+      });
+    }
+  }
+  return modules;
+}
+
+// NTU PDFs render in all caps — convert to a nicer Title Case for display
+function titleCase(s) {
+  const lowers = new Set(['&','of','for','in','to','the','and','a','an','on','at','with']);
+  return s.toLowerCase().split(' ').map((w, i) => {
+    if (i > 0 && lowers.has(w)) return w;
+    return w.charAt(0).toUpperCase() + w.slice(1);
+  }).join(' ');
+}
+
 // ─── CGPA helpers ───────────────────────────────────────────────────────────
 
 const gp = (g) => GRADE_POINTS[g] ?? null;
@@ -193,7 +332,10 @@ function App() {
   const [targetCGPA, setTargetCGPA] = useState(4.50);
   const [loaded, setLoaded] = useState(false);
   const [shareNotice, setShareNotice] = useState('');
+  const [pdfStatus, setPdfStatus] = useState(''); // loading message during PDF import
+  const [pdfPreview, setPdfPreview] = useState(null); // {modules: [...]}
   const fileInputRef = useRef(null);
+  const pdfInputRef = useRef(null);
 
   useEffect(() => {
     (async () => {
@@ -355,6 +497,53 @@ function App() {
     }
   };
 
+  const importPDF = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+
+    try {
+      setPdfStatus('Loading PDF reader…');
+      const buf = await file.arrayBuffer();
+      setPdfStatus('Reading PDF pages…');
+      const text = await extractPdfText(buf);
+      setPdfStatus('Parsing modules…');
+      const parsed = parseDegreeAudit(text);
+      setPdfStatus('');
+
+      if (parsed.length === 0) {
+        alert('No modules found. This may not be an NTU degree audit, or the format isn\'t recognised. Try copying the file from StudentLink → Degree Audit → Print to PDF.');
+        return;
+      }
+
+      // Tag each parsed module with a temp id for the preview
+      const withIds = parsed.map((m, i) => ({ ...m, id: `pdf${Date.now()}_${i}`, _selected: true }));
+      setPdfPreview({ modules: withIds });
+    } catch (err) {
+      setPdfStatus('');
+      alert('Could not read PDF: ' + (err.message || err));
+    }
+  };
+
+  const applyPdfImport = (selectedModules, mode) => {
+    // mode: 'replace' (replace all completed) | 'merge' (replace by code, append new)
+    const clean = selectedModules.map(({ _selected, ...m }) => m);
+
+    setModules(existing => {
+      if (mode === 'replace') {
+        const planned = existing.filter(m => m.status !== 'completed');
+        return [...clean, ...planned];
+      }
+      // merge
+      const byCode = new Map(existing.map(m => [m.code, m]));
+      for (const m of clean) {
+        byCode.set(m.code, { ...byCode.get(m.code), ...m });
+      }
+      return [...byCode.values()];
+    });
+    setPdfPreview(null);
+  };
+
   const grouped = useMemo(() => {
     const groups = {};
     SEMESTERS.forEach(s => groups[s] = []);
@@ -442,10 +631,12 @@ function App() {
           </h1>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn btn-ghost" onClick={() => pdfInputRef.current?.click()}>Import audit (PDF)</button>
           <button className="btn btn-ghost" onClick={shareLink}>Share link</button>
           <button className="btn btn-ghost" onClick={exportJSON}>Export</button>
           <button className="btn btn-ghost" onClick={() => fileInputRef.current?.click()}>Import</button>
           <input ref={fileInputRef} type="file" accept=".json,application/json" onChange={importJSON} style={{ display: 'none' }} />
+          <input ref={pdfInputRef} type="file" accept=".pdf,application/pdf" onChange={importPDF} style={{ display: 'none' }} />
           <button className="btn btn-ghost" onClick={() => setShowSettings(s => !s)}>Settings</button>
           <button className="btn btn-ghost" onClick={resetToSample}>Reset</button>
         </div>
@@ -639,6 +830,31 @@ function App() {
           onCancel={() => setEditing(null)}
           onSave={saveModule}
           onDelete={editingModule ? () => deleteModule(editingModule.id) : null}
+        />
+      )}
+
+      {pdfStatus && (
+        <div style={{
+          position: 'fixed', inset: 0, background: 'rgba(31,26,20,0.45)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 150,
+          backdropFilter: 'blur(4px)',
+        }}>
+          <div style={{
+            background: C.surface, padding: '28px 36px', borderRadius: 12,
+            border: `1px solid ${C.border}`, textAlign: 'center', minWidth: 280,
+          }}>
+            <div style={{ fontSize: 22, color: C.accent, marginBottom: 10 }}>✦</div>
+            <div className="display" style={{ fontSize: 18, fontStyle: 'italic', color: C.text }}>{pdfStatus}</div>
+          </div>
+        </div>
+      )}
+
+      {pdfPreview && (
+        <PdfPreviewModal
+          preview={pdfPreview}
+          setPreview={setPdfPreview}
+          onApply={applyPdfImport}
+          existingCodes={new Set(modules.map(m => m.code))}
         />
       )}
 
@@ -917,6 +1133,128 @@ function Field({ label, children, full }) {
       <span style={{ fontSize: 11, color: C.textMute, letterSpacing: '0.1em', textTransform: 'uppercase' }}>{label}</span>
       {children}
     </label>
+  );
+}
+
+// ─── PDF Preview Modal ──────────────────────────────────────────────────────
+
+function PdfPreviewModal({ preview, setPreview, onApply, existingCodes }) {
+  const [list, setList] = useState(preview.modules);
+
+  const toggle = (i) => {
+    setList(ms => ms.map((m, idx) => idx === i ? { ...m, _selected: !m._selected } : m));
+  };
+  const selectAll = (v) => setList(ms => ms.map(m => ({ ...m, _selected: v })));
+
+  const selected = list.filter(m => m._selected);
+  const conflicts = list.filter(m => existingCodes.has(m.code));
+
+  const semGroups = {};
+  list.forEach((m, i) => {
+    if (!semGroups[m.sem]) semGroups[m.sem] = [];
+    semGroups[m.sem].push({ ...m, _idx: i });
+  });
+
+  return (
+    <div style={{
+      position: 'fixed', inset: 0, background: 'rgba(31,26,20,0.45)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16, zIndex: 100,
+      backdropFilter: 'blur(4px)',
+    }} onClick={() => setPreview(null)}>
+      <div onClick={e => e.stopPropagation()} style={{
+        background: C.surface, border: `1px solid ${C.border}`, borderRadius: 14,
+        padding: 24, maxWidth: 720, width: '100%', maxHeight: '90vh',
+        display: 'flex', flexDirection: 'column',
+        boxShadow: '0 20px 50px rgba(31,26,20,0.18)',
+      }}>
+        <div style={{ marginBottom: 16 }}>
+          <h3 className="display" style={{ margin: '0 0 4px', fontWeight: 400, fontSize: 24, fontStyle: 'italic' }}>
+            Review parsed modules
+          </h3>
+          <div style={{ fontSize: 13, color: C.textMute }}>
+            Found <strong style={{ color: C.text }}>{list.length}</strong> module{list.length !== 1 ? 's' : ''} across {Object.keys(semGroups).length} semester{Object.keys(semGroups).length !== 1 ? 's' : ''}.
+            {conflicts.length > 0 && (
+              <span style={{ color: C.warn, marginLeft: 8 }}>
+                {conflicts.length} match{conflicts.length !== 1 ? '' : 'es'} an existing course code.
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+          <button className="btn btn-ghost btn-tiny" onClick={() => selectAll(true)}>Select all</button>
+          <button className="btn btn-ghost btn-tiny" onClick={() => selectAll(false)}>Select none</button>
+          <div style={{ flex: 1 }} />
+          <div style={{ fontSize: 12, color: C.textDim, alignSelf: 'center' }}>
+            {selected.length} selected
+          </div>
+        </div>
+
+        <div style={{
+          flex: 1, overflowY: 'auto',
+          border: `1px solid ${C.borderSoft}`, borderRadius: 10, background: C.bg,
+        }}>
+          {Object.entries(semGroups).sort(([a],[b]) => a.localeCompare(b)).map(([sem, mods]) => (
+            <div key={sem}>
+              <div style={{
+                background: C.surface2, padding: '8px 14px', fontSize: 11,
+                letterSpacing: '0.18em', textTransform: 'uppercase', color: C.textMute,
+                fontWeight: 500, borderBottom: `1px solid ${C.borderSoft}`,
+              }}>
+                <span style={{ color: C.accent, fontFamily: '"JetBrains Mono", monospace' }}>{sem}</span>
+                <span style={{ marginLeft: 10 }}>{mods.length} module{mods.length !== 1 ? 's' : ''}</span>
+              </div>
+              {mods.map(m => {
+                const conflict = existingCodes.has(m.code);
+                return (
+                  <label key={m._idx} style={{
+                    display: 'flex', alignItems: 'center', gap: 10, padding: '8px 14px',
+                    borderBottom: `1px solid ${C.borderSoft}`, cursor: 'pointer',
+                    background: conflict ? 'rgba(196,122,74,0.06)' : 'transparent',
+                  }}>
+                    <input
+                      type="checkbox"
+                      className="checkbox"
+                      checked={!!m._selected}
+                      onChange={() => toggle(m._idx)}
+                    />
+                    <span className="mono" style={{ fontSize: 12, color: C.text, fontWeight: 500, minWidth: 75 }}>{m.code}</span>
+                    <span style={{ fontSize: 13, flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.name}</span>
+                    {conflict && (
+                      <span style={{ fontSize: 10, color: C.warn, fontWeight: 600, letterSpacing: '0.05em', textTransform: 'uppercase' }}>conflict</span>
+                    )}
+                    <span className="badge" style={{
+                      color: (TYPE_META[m.type] || TYPE_META.BDE).color,
+                      background: (TYPE_META[m.type] || TYPE_META.BDE).bg,
+                    }}>{m.type}</span>
+                    <span className="mono" style={{ fontSize: 11, color: C.textMute, minWidth: 36, textAlign: 'right' }}>{m.au} AU</span>
+                    <span className="grade-pill mono" style={{
+                      color: m.grade === 'P' ? C.good : C.text,
+                      background: m.grade === 'P' ? 'rgba(74,122,74,0.10)' : C.accentBg,
+                      border: `1px solid ${C.borderSoft}`,
+                    }}>{m.grade}</span>
+                  </label>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+
+        <div style={{ fontSize: 11, color: C.textDim, marginTop: 12, lineHeight: 1.6 }}>
+          <strong style={{ color: C.textMute }}>Replace</strong> wipes existing completed modules and inserts these (keeps your planned Y4). <strong style={{ color: C.textMute }}>Merge</strong> overwrites by course code where they match; keeps the rest.
+        </div>
+
+        <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16 }}>
+          <button className="btn" onClick={() => setPreview(null)}>Cancel</button>
+          <button className="btn" disabled={selected.length === 0} onClick={() => onApply(selected, 'merge')}>
+            Merge ({selected.length})
+          </button>
+          <button className="btn btn-primary" disabled={selected.length === 0} onClick={() => onApply(selected, 'replace')}>
+            Replace completed ({selected.length})
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 
